@@ -30,7 +30,7 @@ use crate::converters::{
 };
 use crate::schemas::anthropic::{
     ContentBlock, ErrorResponse, Message, MessageContent, MessageRequest, MessageResponse,
-    StopReason, SystemContent, ToolResultValue, Usage,
+    StopReason, SystemContent, SystemMessage, ToolResultValue, Usage,
 };
 use crate::server::state::AppState;
 use crate::services::{BedrockError, ConverseRequest, ProviderError};
@@ -214,6 +214,11 @@ pub async fn create_message(
 ) -> Result<MessageApiResponse, ApiError> {
     let start_time = Instant::now();
     let request_id = Uuid::new_v4().to_string();
+
+    // Hoist any `system`-role messages out of `messages` into the top-level
+    // `system` field (some clients place system prompts inline; Bedrock Converse
+    // only accepts user/assistant roles).
+    normalize_system_messages(&mut request);
 
     // Extract API key info for logging
     let user_id = api_key_info.as_ref().map(|k| k.user_id.as_str()).unwrap_or("unknown");
@@ -510,6 +515,57 @@ fn build_converse_request(
     }
 
     Ok((converse_req, tool_name_mapper))
+}
+
+/// Normalize a request by hoisting any `system`-role messages out of the
+/// `messages` array into the top-level `system` field.
+///
+/// The Anthropic API requires system prompts in the top-level `system` field,
+/// but some clients (e.g. tools bridging from OpenAI-style chat formats) place a
+/// `{"role":"system",...}` entry inside `messages`. Bedrock's Converse API only
+/// accepts `user`/`assistant` roles, so we lift those entries up front instead of
+/// rejecting the request. System messages are prepended (in order) to any existing
+/// system content so they keep their leading position in the prompt.
+fn normalize_system_messages(request: &mut MessageRequest) {
+    if !request.messages.iter().any(|m| m.role == "system") {
+        return;
+    }
+
+    let mut hoisted: Vec<SystemMessage> = Vec::new();
+    let mut kept: Vec<Message> = Vec::with_capacity(request.messages.len());
+
+    for msg in request.messages.drain(..) {
+        if msg.role == "system" {
+            // Flatten the message content into text system blocks.
+            for block in msg.content.into_blocks() {
+                if let ContentBlock::Text { text, .. } = block {
+                    if !text.trim().is_empty() {
+                        hoisted.push(SystemMessage::new(text));
+                    }
+                }
+            }
+        } else {
+            kept.push(msg);
+        }
+    }
+    request.messages = kept;
+
+    if hoisted.is_empty() {
+        return;
+    }
+
+    // Merge hoisted system blocks ahead of any existing system content.
+    let mut blocks: Vec<SystemMessage> = hoisted;
+    match request.system.take() {
+        Some(SystemContent::Text(text)) => {
+            if !text.trim().is_empty() {
+                blocks.push(SystemMessage::new(text));
+            }
+        }
+        Some(SystemContent::Messages(existing)) => blocks.extend(existing),
+        None => {}
+    }
+    request.system = Some(SystemContent::Messages(blocks));
 }
 
 /// Convert Anthropic messages to SDK messages
@@ -1650,6 +1706,64 @@ async fn handle_provider_routed_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn user_msg(text: &str) -> Message {
+        Message { role: "user".to_string(), content: MessageContent::Text(text.to_string()) }
+    }
+
+    #[test]
+    fn test_normalize_hoists_system_role_message() {
+        let mut req = MessageRequest::new(
+            "m",
+            vec![
+                Message { role: "system".to_string(), content: MessageContent::Text("You are helpful.".to_string()) },
+                user_msg("hi"),
+            ],
+            64,
+        );
+        normalize_system_messages(&mut req);
+        // The system-role message is removed from `messages`...
+        assert_eq!(req.messages.len(), 1);
+        assert_eq!(req.messages[0].role, "user");
+        // ...and lifted into the top-level `system` field.
+        match req.system {
+            Some(SystemContent::Messages(blocks)) => {
+                assert_eq!(blocks.len(), 1);
+                assert_eq!(blocks[0].text, "You are helpful.");
+            }
+            other => panic!("expected hoisted system messages, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_normalize_prepends_before_existing_system() {
+        let mut req = MessageRequest::new(
+            "m",
+            vec![
+                Message { role: "system".to_string(), content: MessageContent::Text("Inline sys.".to_string()) },
+                user_msg("hi"),
+            ],
+            64,
+        );
+        req.system = Some(SystemContent::Text("Top-level sys.".to_string()));
+        normalize_system_messages(&mut req);
+        match req.system {
+            Some(SystemContent::Messages(blocks)) => {
+                assert_eq!(blocks.len(), 2);
+                assert_eq!(blocks[0].text, "Inline sys."); // hoisted goes first
+                assert_eq!(blocks[1].text, "Top-level sys.");
+            }
+            other => panic!("expected merged system messages, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_normalize_noop_without_system_role() {
+        let mut req = MessageRequest::new("m", vec![user_msg("hi")], 64);
+        normalize_system_messages(&mut req);
+        assert_eq!(req.messages.len(), 1);
+        assert!(req.system.is_none());
+    }
 
     #[test]
     fn test_api_error_status_codes() {

@@ -8,7 +8,7 @@ use crate::db::{DynamoDbBackend, DynamoDbClient, StorageBackend};
 use crate::services::{
     BedrockProvider, BedrockService, DeepSeekProvider, DeepSeekProviderConfig,
     GeminiConfig as GeminiServiceConfig, GeminiProvider, GeminiService, LoadBalanceStrategy,
-    OpenAIProvider, OpenAIProviderConfig, ProviderRouter, PtcService, UsageTracker,
+    MantleClient, OpenAIProvider, OpenAIProviderConfig, ProviderRouter, PtcService, UsageTracker,
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -45,6 +45,10 @@ pub struct AppState {
 
     /// Unified provider router for model-based routing
     pub provider_router: Arc<ProviderRouter>,
+
+    /// Bedrock mantle passthrough client for native OpenAI Responses API
+    /// (GPT-5.5/5.4/Codex). `None` if disabled or unbuildable.
+    pub mantle: Option<Arc<MantleClient>>,
 }
 
 impl AppState {
@@ -200,6 +204,27 @@ impl AppState {
 
         let provider_router = Arc::new(provider_router);
 
+        // Initialize Bedrock mantle passthrough client (native OpenAI Responses API
+        // for GPT-5.5/5.4/Codex). Decoupled region/auth from the main Bedrock client.
+        let mantle = if settings.bedrock_mantle.enabled {
+            match MantleClient::new(settings.bedrock_mantle.clone()).await {
+                Ok(c) => {
+                    tracing::info!(
+                        region = %settings.bedrock_mantle.region,
+                        "Bedrock mantle passthrough enabled"
+                    );
+                    Some(Arc::new(c))
+                }
+                Err(e) => {
+                    tracing::warn!("Mantle client init failed: {}. Mantle passthrough disabled.", e);
+                    None
+                }
+            }
+        } else {
+            tracing::debug!("Bedrock mantle passthrough disabled");
+            None
+        };
+
         tracing::info!("Application state initialized successfully");
 
         Ok(Self {
@@ -212,6 +237,7 @@ impl AppState {
             ptc_service,
             gemini_service,
             provider_router,
+            mantle,
         })
     }
 
@@ -233,6 +259,11 @@ impl AppState {
     /// Check if Gemini is available
     pub fn is_gemini_available(&self) -> bool {
         self.gemini_service.is_some()
+    }
+
+    /// Return the mantle client iff it's enabled AND the given model routes to it.
+    pub fn mantle_for(&self, model: &str) -> Option<&Arc<MantleClient>> {
+        self.mantle.as_ref().filter(|m| m.matches_model(model))
     }
 
     /// Check the health of AWS services

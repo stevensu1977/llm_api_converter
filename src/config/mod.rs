@@ -11,6 +11,6 @@ pub use aws::{
     create_dynamodb_client, AwsConfigBuilder,
 };
 pub use settings::{
-    BackendPoolConfig, BedrockConfig, BedrockProfileConfig, Environment, FeatureFlags,
-    GeminiConfig, PtcConfig, RateLimitConfig, Settings,
+    BackendPoolConfig, BedrockConfig, BedrockMantleConfig, BedrockProfileConfig, Environment,
+    FeatureFlags, GeminiConfig, PtcConfig, RateLimitConfig, Settings,
 };

@@ -11,6 +11,7 @@
 //! (`response.output_text.delta` → `response.completed`).
 
 use axum::{
+    body::{Body, Bytes},
     extract::State,
     http::HeaderMap,
     response::{sse::Event, IntoResponse, Response, Sse},
@@ -18,6 +19,7 @@ use axum::{
 };
 use futures::stream::Stream;
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -40,9 +42,17 @@ use crate::server::state::AppState;
 // ============================================================================
 
 /// Either a JSON Responses object or an SSE stream of Responses events.
+///
+/// `Json`/`Stream` are produced by the internal Converse translation path;
+/// `RawJson`/`RawStream` are produced by the mantle passthrough path, which
+/// relays the upstream OpenAI response verbatim.
 pub enum ResponsesApiResponse {
     Json(Json<ResponsesResponse>),
     Stream(Sse<std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>>),
+    /// Raw upstream JSON (mantle passthrough, non-streaming).
+    RawJson(serde_json::Value),
+    /// Raw upstream SSE byte stream (mantle passthrough, streaming).
+    RawStream(Body),
 }
 
 impl IntoResponse for ResponsesApiResponse {
@@ -50,6 +60,13 @@ impl IntoResponse for ResponsesApiResponse {
         match self {
             ResponsesApiResponse::Json(json) => json.into_response(),
             ResponsesApiResponse::Stream(sse) => sse.into_response(),
+            ResponsesApiResponse::RawJson(value) => Json(value).into_response(),
+            ResponsesApiResponse::RawStream(body) => Response::builder()
+                .header("content-type", "text/event-stream")
+                .header("cache-control", "no-cache")
+                .body(body)
+                .expect("valid SSE response")
+                .into_response(),
         }
     }
 }
@@ -59,12 +76,39 @@ impl IntoResponse for ResponsesApiResponse {
 // ============================================================================
 
 /// POST /v1/responses — OpenAI Responses API.
+///
+/// Routing: model ids that match the Bedrock mantle patterns (e.g. `openai.gpt-5.5`)
+/// are forwarded transparently to Bedrock's native OpenAI Responses endpoint,
+/// preserving all request/response fields. Everything else goes through the
+/// internal Responses→ChatCompletions→Bedrock Converse translation pipeline.
 pub async fn create_response(
     State(state): State<AppState>,
     _headers: HeaderMap,
     _api_key_info: Option<Extension<crate::middleware::auth::ApiKeyInfo>>,
-    Json(request): Json<ResponsesRequest>,
+    body: Bytes,
 ) -> Result<ResponsesApiResponse, OpenAIApiError> {
+    // Parse just enough of the raw body to make a routing decision. We keep the
+    // raw bytes around so the mantle passthrough preserves fields (e.g. `reasoning`,
+    // `text.verbosity`) that the strongly-typed `ResponsesRequest` would drop.
+    let raw: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|e| OpenAIApiError::bad_request(format!("Invalid JSON body: {e}")))?;
+    let model = raw
+        .get("model")
+        .and_then(|m| m.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let stream = raw.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
+
+    // Mantle passthrough branch.
+    if let Some(mantle) = state.mantle_for(&model) {
+        return mantle_passthrough(mantle.clone(), body, stream, &model).await;
+    }
+
+    // Legacy typed path: re-deserialize into the strongly-typed request and run
+    // the existing Converse translation pipeline.
+    let request: ResponsesRequest = serde_json::from_slice(&body)
+        .map_err(|e| OpenAIApiError::bad_request(format!("Invalid Responses request: {e}")))?;
+
     let request_id = Uuid::new_v4().to_string();
     let start_time = Instant::now();
 
@@ -109,6 +153,94 @@ pub async fn create_response(
     );
 
     Ok(ResponsesApiResponse::Json(Json(response)))
+}
+
+// ============================================================================
+// Mantle passthrough (native OpenAI Responses API on Bedrock)
+// ============================================================================
+
+/// Forward a Responses request transparently to the Bedrock mantle endpoint.
+///
+/// The request body is sent (almost) verbatim and the upstream response — JSON
+/// or `text/event-stream` — is relayed back unchanged.
+async fn mantle_passthrough(
+    mantle: Arc<crate::services::MantleClient>,
+    body: Bytes,
+    stream: bool,
+    model: &str,
+) -> Result<ResponsesApiResponse, OpenAIApiError> {
+    let request_id = Uuid::new_v4().to_string();
+    let start_time = Instant::now();
+    tracing::info!(
+        request_id = %request_id,
+        model = %model,
+        stream = stream,
+        "Processing Responses API request via mantle passthrough"
+    );
+
+    let bytes = body.to_vec();
+
+    if stream {
+        let upstream = mantle
+            .responses_stream(bytes)
+            .await
+            .map_err(mantle_err_to_openai)?;
+        // Relay the upstream SSE byte stream through unchanged.
+        let byte_stream = upstream.bytes_stream();
+        tracing::info!(
+            request_id = %request_id,
+            duration_ms = start_time.elapsed().as_millis(),
+            "Mantle passthrough stream established"
+        );
+        return Ok(ResponsesApiResponse::RawStream(Body::from_stream(
+            byte_stream,
+        )));
+    }
+
+    let json = mantle
+        .responses_json(bytes)
+        .await
+        .map_err(mantle_err_to_openai)?;
+    tracing::info!(
+        request_id = %request_id,
+        model = %model,
+        duration_ms = start_time.elapsed().as_millis(),
+        "Mantle passthrough request completed"
+    );
+    Ok(ResponsesApiResponse::RawJson(json))
+}
+
+/// Map a `MantleError` onto the OpenAI-style API error, preserving upstream status.
+fn mantle_err_to_openai(err: crate::services::MantleError) -> OpenAIApiError {
+    use crate::services::MantleError;
+    match err {
+        MantleError::Upstream { status, body } => {
+            // Preserve the upstream status code; surface the upstream body as the message.
+            OpenAIApiError {
+                status: axum::http::StatusCode::from_u16(status)
+                    .unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
+                error: crate::schemas::openai::OpenAIErrorResponse::server_error(&body),
+            }
+        }
+        MantleError::NoCredentials => OpenAIApiError {
+            status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            error: crate::schemas::openai::OpenAIErrorResponse::server_error(
+                "Mantle passthrough has no credentials configured",
+            ),
+        },
+        MantleError::Signing(msg) => OpenAIApiError {
+            status: axum::http::StatusCode::BAD_GATEWAY,
+            error: crate::schemas::openai::OpenAIErrorResponse::server_error(&format!(
+                "Mantle signing error: {msg}"
+            )),
+        },
+        MantleError::Http(msg) => OpenAIApiError {
+            status: axum::http::StatusCode::BAD_GATEWAY,
+            error: crate::schemas::openai::OpenAIErrorResponse::server_error(&format!(
+                "Mantle upstream connection error: {msg}"
+            )),
+        },
+    }
 }
 
 // ============================================================================
@@ -362,6 +494,30 @@ fn sse_event(event_type: &str, data: &serde_json::Value) -> Result<Event, Infall
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_raw_routing_extracts_model_and_preserves_unknown_fields() {
+        // A request with GPT-5.5-only fields (`reasoning`, `text.verbosity`) that
+        // the typed `ResponsesRequest` does not model. The passthrough path operates
+        // on raw JSON, so these must survive round-tripping.
+        let body = serde_json::json!({
+            "model": "openai.gpt-5.5",
+            "input": "hi",
+            "stream": true,
+            "reasoning": {"effort": "high"},
+            "text": {"verbosity": "low"}
+        });
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+
+        let model = raw.get("model").and_then(|m| m.as_str()).unwrap_or_default();
+        let stream = raw.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
+        assert_eq!(model, "openai.gpt-5.5");
+        assert!(stream);
+        // Unknown fields preserved.
+        assert_eq!(raw["reasoning"]["effort"], "high");
+        assert_eq!(raw["text"]["verbosity"], "low");
+    }
 
     #[test]
     fn test_responses_to_chat_string_input() {

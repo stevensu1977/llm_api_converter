@@ -77,6 +77,9 @@ async fn main() -> Result<()> {
     // Initialize tracing subscriber with JSON output
     init_tracing(&settings.log_level, args.log_file.as_ref());
 
+    // Initialize Prometheus metrics
+    llm_api_converter::middleware::metrics::init_metrics();
+
     // Print ephemeral API key to console
     println!("\n{}", "=".repeat(60));
     println!("  Ephemeral API Key (valid for this session only):");

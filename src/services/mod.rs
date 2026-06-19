@@ -8,11 +8,13 @@ pub mod bedrock_provider;
 pub mod deepseek_provider;
 pub mod gemini;
 pub mod gemini_provider;
+pub mod mantle_provider;
 pub mod openai_provider;
 pub mod prompt_cache;
 pub mod provider;
 pub mod provider_router;
 pub mod ptc;
+pub mod unified_conv;
 pub mod usage_tracker;
 
 pub use backend_pool::{
@@ -26,6 +28,7 @@ pub use bedrock_provider::BedrockProvider;
 pub use deepseek_provider::{DeepSeekProvider, DeepSeekProviderConfig};
 pub use gemini::{GeminiConfig, GeminiService, GeminiServiceError, GeminiStream};
 pub use gemini_provider::GeminiProvider;
+pub use mantle_provider::{MantleClient, MantleError};
 pub use openai_provider::{OpenAIProvider, OpenAIProviderConfig};
 pub use provider::{LLMProvider, ProviderError, UnifiedChatRequest, UnifiedChatResponse};
 pub use provider_router::ProviderRouter;

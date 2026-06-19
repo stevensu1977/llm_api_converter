@@ -24,3 +24,13 @@ Thumbs.db
 # Logs
 logs/
 *.log
+
+# Python virtualenv
+.venv/
+
+# Production env with secrets
+.env.production.json
+
+# Python caches
+__pycache__/
+*.pyc

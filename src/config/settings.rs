@@ -167,6 +167,75 @@ impl DeepSeekConfig {
     }
 }
 
+/// Amazon Bedrock "mantle" OpenAI-compatible Responses API passthrough config.
+///
+/// GPT-5.5 / GPT-5.4 / Codex models are served by Bedrock only through the native
+/// OpenAI Responses API at `https://bedrock-mantle.<region>.api.aws/openai/v1/responses`
+/// (NOT bedrock-runtime). Requests for these models are forwarded transparently.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct BedrockMantleConfig {
+    pub enabled: bool,
+    /// Region for the mantle endpoint (default us-east-2; decoupled from aws_region).
+    pub region: String,
+    /// Optional full base URL override. If None, built from region.
+    pub base_url: Option<String>,
+    /// Optional bearer token (AWS_BEARER_TOKEN_BEDROCK). If set, used instead of SigV4.
+    #[serde(skip_serializing)]
+    pub bearer_token: Option<String>,
+    pub timeout_seconds: u64,
+    /// Glob patterns whose model ids route to mantle (e.g. "openai.gpt-5*").
+    pub model_patterns: Vec<String>,
+}
+
+impl Default for BedrockMantleConfig {
+    fn default() -> Self {
+        Self {
+            // SigV4 needs no secret; resolved lazily per request.
+            enabled: true,
+            region: "us-east-2".to_string(),
+            base_url: None,
+            bearer_token: None,
+            timeout_seconds: 120,
+            model_patterns: vec!["openai.gpt-5*".to_string(), "openai.gpt-*".to_string()],
+        }
+    }
+}
+
+impl BedrockMantleConfig {
+    /// Host portion of the mantle endpoint (used for the SigV4 `host` header).
+    pub fn host(&self) -> String {
+        match &self.base_url {
+            Some(b) => b
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .trim_end_matches('/')
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .to_string(),
+            None => format!("bedrock-mantle.{}.api.aws", self.region),
+        }
+    }
+
+    /// Resolve the target URL for the `/openai/v1/responses` endpoint.
+    pub fn responses_url(&self) -> String {
+        match &self.base_url {
+            Some(b) => format!("{}/openai/v1/responses", b.trim_end_matches('/')),
+            None => format!(
+                "https://bedrock-mantle.{}.api.aws/openai/v1/responses",
+                self.region
+            ),
+        }
+    }
+
+    /// Does this model id route to mantle?
+    pub fn matches_model(&self, model: &str) -> bool {
+        self.model_patterns
+            .iter()
+            .any(|p| crate::services::provider::model_matches_pattern(model, p))
+    }
+}
+
 /// Storage backend configuration
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct StorageConfig {
@@ -348,6 +417,9 @@ pub struct Settings {
     // DeepSeek configuration
     pub deepseek: DeepSeekConfig,
 
+    // Bedrock mantle (OpenAI Responses API) passthrough configuration
+    pub bedrock_mantle: BedrockMantleConfig,
+
     // Storage backend configuration
     pub storage: StorageConfig,
 
@@ -523,6 +595,27 @@ impl Settings {
                 timeout_seconds: env_or_default("DEEPSEEK_TIMEOUT_SECONDS", "120")
                     .parse()
                     .unwrap_or(120),
+            },
+
+            // Bedrock mantle (OpenAI Responses API) passthrough configuration
+            bedrock_mantle: BedrockMantleConfig {
+                enabled: env_or_default("BEDROCK_MANTLE_ENABLED", "true")
+                    .parse()
+                    .unwrap_or(true),
+                region: env_or_default("BEDROCK_MANTLE_REGION", "us-east-2"),
+                base_url: env::var("BEDROCK_MANTLE_BASE_URL").ok(),
+                bearer_token: env::var("AWS_BEARER_TOKEN_BEDROCK").ok(),
+                timeout_seconds: env_or_default("BEDROCK_MANTLE_TIMEOUT_SECONDS", "120")
+                    .parse()
+                    .unwrap_or(120),
+                model_patterns: {
+                    let p = parse_comma_separated_env("BEDROCK_MANTLE_MODEL_PATTERNS");
+                    if p.is_empty() {
+                        BedrockMantleConfig::default().model_patterns
+                    } else {
+                        p
+                    }
+                },
             },
 
             // Storage configuration
@@ -764,6 +857,7 @@ impl Default for Settings {
             gemini: GeminiConfig::default(),
             openai: OpenAIConfig::default(),
             deepseek: DeepSeekConfig::default(),
+            bedrock_mantle: BedrockMantleConfig::default(),
             storage: StorageConfig::default(),
             bedrock: BedrockConfig::default(),
             default_model_mapping: Self::load_default_model_mapping(),

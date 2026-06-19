@@ -363,6 +363,29 @@ pub struct CompletionUsage {
     /// Detailed completion token breakdown (optional)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completion_tokens_details: Option<CompletionTokensDetails>,
+
+    /// Tokens read from cache (prompt caching) - direct field for compatibility
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+/// Prompt token breakdown
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptTokensDetails {
+    /// Tokens read from cache
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<i32>,
+    /// Tokens written to cache
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_tokens_details: Option<CachedTokensDetails>,
+}
+
+/// Cached token details
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedTokensDetails {
+    /// Tokens written to cache for future use
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_tokens: Option<i32>,
 }
 
 /// Detailed completion token breakdown
@@ -370,6 +393,9 @@ pub struct CompletionUsage {
 pub struct CompletionTokensDetails {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<i32>,
+    /// Tokens read from cache (prompt caching)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<i32>,
 }
 
 // ============================================================================

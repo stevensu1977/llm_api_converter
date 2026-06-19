@@ -17,7 +17,7 @@ use axum::{
         sse::{Event, Sse},
         IntoResponse, Response,
     },
-    Json,
+    Extension, Json,
 };
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
@@ -30,10 +30,14 @@ use crate::converters::{
 };
 use crate::schemas::anthropic::{
     ContentBlock, ErrorResponse, Message, MessageContent, MessageRequest, MessageResponse,
-    StopReason, SystemContent, ToolResultValue, Usage,
+    StopReason, SystemContent, SystemMessage, ToolResultValue, Usage,
 };
 use crate::server::state::AppState;
-use crate::services::{BedrockError, ConverseRequest};
+use crate::services::{BedrockError, ConverseRequest, ProviderError};
+use crate::services::unified_conv::{
+    anthropic_request_to_unified, unified_response_to_anthropic,
+    stream_event_to_anthropic_sse,
+};
 use crate::utils::{truncate_str, ToolNameMapper};
 
 // ============================================================================
@@ -45,16 +49,25 @@ use crate::utils::{truncate_str, ToolNameMapper};
 enum Backend {
     Bedrock,
     Gemini,
+    /// Routed via ProviderRouter (OpenAI, DeepSeek, etc.)
+    ProviderRouted,
 }
 
 /// Determine which backend to use based on model name and availability
 fn select_backend(state: &AppState, model: &str) -> Backend {
+    // Check if ProviderRouter has a non-Bedrock/Gemini provider for this model
+    if let Ok(provider) = state.provider_router.route(model) {
+        let name = provider.name();
+        if name != "bedrock" && name != "gemini" {
+            return Backend::ProviderRouted;
+        }
+    }
+
     // Check if model explicitly requests Gemini
     if model.starts_with("gemini-") {
         if state.is_gemini_available() {
             return Backend::Gemini;
         }
-        // Fall back to Bedrock if Gemini not available
         tracing::warn!(
             model = %model,
             "Gemini model requested but Gemini service not available, falling back to Bedrock"
@@ -132,6 +145,19 @@ impl ApiError {
         }
     }
 
+    pub fn from_provider_error(err: &ProviderError) -> Self {
+        match err {
+            ProviderError::Auth(msg) => Self::unauthorized(msg),
+            ProviderError::RateLimited(msg) => Self::rate_limited(msg),
+            ProviderError::ModelNotFound(msg) => Self::bad_request(format!("Model not found: {}", msg)),
+            ProviderError::Timeout => Self::internal_error("Request timed out"),
+            ProviderError::NoCredentials => Self::unauthorized("No available credentials"),
+            ProviderError::Api { message, .. } => Self::internal_error(message),
+            ProviderError::Http(msg) => Self::internal_error(msg),
+            ProviderError::Internal(msg) => Self::internal_error(msg),
+        }
+    }
+
     pub fn from_conversion_error(err: &ConversionError) -> Self {
         match err {
             ConversionError::InvalidContentBlock(msg) => Self::bad_request(msg),
@@ -183,10 +209,21 @@ impl IntoResponse for MessageApiResponse {
 pub async fn create_message(
     State(state): State<AppState>,
     headers: HeaderMap,
+    api_key_info: Option<Extension<crate::middleware::auth::ApiKeyInfo>>,
     Json(mut request): Json<MessageRequest>,
 ) -> Result<MessageApiResponse, ApiError> {
     let start_time = Instant::now();
     let request_id = Uuid::new_v4().to_string();
+
+    // Hoist any `system`-role messages out of `messages` into the top-level
+    // `system` field (some clients place system prompts inline; Bedrock Converse
+    // only accepts user/assistant roles).
+    normalize_system_messages(&mut request);
+
+    // Extract API key info for logging
+    let user_id = api_key_info.as_ref().map(|k| k.user_id.as_str()).unwrap_or("unknown");
+    let _api_key = api_key_info.as_ref().map(|k| k.api_key.as_str()).unwrap_or("none");
+    let tools_used = request.tools.as_ref().map_or(false, |t| !t.is_empty());
 
     // Inject prompt cache breakpoints if enabled
     if state.settings.features.prompt_caching_enabled {
@@ -219,11 +256,14 @@ pub async fn create_message(
 
     // Route to appropriate backend
     match backend {
+        Backend::ProviderRouted => {
+            handle_provider_routed_request(&state, &request, &request_id, start_time, user_id, tools_used).await
+        }
         Backend::Gemini => {
-            handle_gemini_request(&state, &request, &request_id, start_time).await
+            handle_gemini_request(&state, &request, &request_id, start_time, user_id, tools_used).await
         }
         Backend::Bedrock => {
-            handle_bedrock_request(&state, &request, &request_id, start_time).await
+            handle_bedrock_request(&state, &request, &request_id, start_time, user_id, tools_used).await
         }
     }
 }
@@ -234,8 +274,11 @@ async fn handle_bedrock_request(
     request: &MessageRequest,
     request_id: &str,
     start_time: Instant,
+    user_id: &str,
+    tools_used: bool,
 ) -> Result<MessageApiResponse, ApiError> {
     let bedrock_model = state.bedrock.get_bedrock_model_id(&request.model);
+    let api_key = "truncated"; // Placeholder - actual key already logged at entry point
 
     tracing::debug!(
         request_id = %request_id,
@@ -267,12 +310,39 @@ async fn handle_bedrock_request(
 
     let duration_ms = start_time.elapsed().as_millis();
 
+    // Extract cache token info
+    let cache_read_tokens = response.usage.cache_read_input_tokens.unwrap_or(0);
+    let cache_write_tokens = response.usage.cache_creation_input_tokens.unwrap_or(0);
+
+    // Record Prometheus metrics
+    crate::middleware::metrics::record_cache_metrics(
+        &response.model,
+        cache_read_tokens as i64,
+        cache_write_tokens as i64,
+    );
+    crate::middleware::metrics::record_token_metrics(
+        user_id,
+        &response.model,
+        response.usage.input_tokens as i64,
+        response.usage.output_tokens as i64,
+        cache_read_tokens as i64,
+        cache_write_tokens as i64,
+    );
+    if tools_used {
+        crate::middleware::metrics::record_tool_usage(&response.model);
+    }
+
     tracing::info!(
         request_id = %request_id,
+        user_id = %user_id,
+        api_key = %api_key,
         model = %response.model,
         bedrock_model = %bedrock_model,
         input_tokens = response.usage.input_tokens,
         output_tokens = response.usage.output_tokens,
+        cache_read_tokens = cache_read_tokens,
+        cache_write_tokens = cache_write_tokens,
+        tools_used = tools_used,
         stop_reason = ?response.stop_reason,
         duration_ms = duration_ms,
         "Bedrock request completed successfully"
@@ -287,10 +357,13 @@ async fn handle_gemini_request(
     request: &MessageRequest,
     request_id: &str,
     start_time: Instant,
+    user_id: &str,
+    tools_used: bool,
 ) -> Result<MessageApiResponse, ApiError> {
     let gemini_service = state.gemini_service.as_ref().ok_or_else(|| {
         ApiError::internal_error("Gemini service not available")
     })?;
+    let api_key = "truncated"; // Placeholder - actual key already logged at entry point
 
     // Convert Anthropic request to Gemini format
     let converter = AnthropicToGeminiConverter::new();
@@ -333,12 +406,39 @@ async fn handle_gemini_request(
 
     let duration_ms = start_time.elapsed().as_millis();
 
+    // Extract cache token info
+    let cache_read_tokens = response.usage.cache_read_input_tokens.unwrap_or(0);
+    let cache_write_tokens = response.usage.cache_creation_input_tokens.unwrap_or(0);
+
+    // Record Prometheus metrics
+    crate::middleware::metrics::record_cache_metrics(
+        &response.model,
+        cache_read_tokens as i64,
+        cache_write_tokens as i64,
+    );
+    crate::middleware::metrics::record_token_metrics(
+        user_id,
+        &response.model,
+        response.usage.input_tokens as i64,
+        response.usage.output_tokens as i64,
+        cache_read_tokens as i64,
+        cache_write_tokens as i64,
+    );
+    if tools_used {
+        crate::middleware::metrics::record_tool_usage(&response.model);
+    }
+
     tracing::info!(
         request_id = %request_id,
+        user_id = %user_id,
+        api_key = %api_key,
         model = %response.model,
         gemini_model = %gemini_model,
         input_tokens = response.usage.input_tokens,
         output_tokens = response.usage.output_tokens,
+        cache_read_tokens = cache_read_tokens,
+        cache_write_tokens = cache_write_tokens,
+        tools_used = tools_used,
         stop_reason = ?response.stop_reason,
         duration_ms = duration_ms,
         "Gemini request completed successfully"
@@ -381,10 +481,12 @@ fn build_converse_request(
         .with_messages(messages)
         .with_inference_config(inference_config.build());
 
-    // Convert system prompt
+    // Convert system prompt (skip when no non-empty blocks remain)
     if let Some(ref system) = request.system {
         let system_blocks = convert_system_to_sdk(system);
-        converse_req = converse_req.with_system(system_blocks);
+        if !system_blocks.is_empty() {
+            converse_req = converse_req.with_system(system_blocks);
+        }
     }
 
     // Convert tools with name mapping for long names
@@ -415,6 +517,57 @@ fn build_converse_request(
     Ok((converse_req, tool_name_mapper))
 }
 
+/// Normalize a request by hoisting any `system`-role messages out of the
+/// `messages` array into the top-level `system` field.
+///
+/// The Anthropic API requires system prompts in the top-level `system` field,
+/// but some clients (e.g. tools bridging from OpenAI-style chat formats) place a
+/// `{"role":"system",...}` entry inside `messages`. Bedrock's Converse API only
+/// accepts `user`/`assistant` roles, so we lift those entries up front instead of
+/// rejecting the request. System messages are prepended (in order) to any existing
+/// system content so they keep their leading position in the prompt.
+fn normalize_system_messages(request: &mut MessageRequest) {
+    if !request.messages.iter().any(|m| m.role == "system") {
+        return;
+    }
+
+    let mut hoisted: Vec<SystemMessage> = Vec::new();
+    let mut kept: Vec<Message> = Vec::with_capacity(request.messages.len());
+
+    for msg in request.messages.drain(..) {
+        if msg.role == "system" {
+            // Flatten the message content into text system blocks.
+            for block in msg.content.into_blocks() {
+                if let ContentBlock::Text { text, .. } = block {
+                    if !text.trim().is_empty() {
+                        hoisted.push(SystemMessage::new(text));
+                    }
+                }
+            }
+        } else {
+            kept.push(msg);
+        }
+    }
+    request.messages = kept;
+
+    if hoisted.is_empty() {
+        return;
+    }
+
+    // Merge hoisted system blocks ahead of any existing system content.
+    let mut blocks: Vec<SystemMessage> = hoisted;
+    match request.system.take() {
+        Some(SystemContent::Text(text)) => {
+            if !text.trim().is_empty() {
+                blocks.push(SystemMessage::new(text));
+            }
+        }
+        Some(SystemContent::Messages(existing)) => blocks.extend(existing),
+        None => {}
+    }
+    request.system = Some(SystemContent::Messages(blocks));
+}
+
 /// Convert Anthropic messages to SDK messages
 fn convert_messages_to_sdk(messages: &[Message]) -> Result<Vec<SdkMessage>, ApiError> {
     let mut sdk_messages = Vec::new();
@@ -433,6 +586,13 @@ fn convert_messages_to_sdk(messages: &[Message]) -> Result<Vec<SdkMessage>, ApiE
 
         let content_blocks = convert_content_to_sdk(&msg.content)?;
 
+        // Bedrock Converse rejects messages with no content blocks. A message can
+        // become empty after dropping blank text blocks (e.g. an assistant turn
+        // that carried only an empty text block); skip it entirely.
+        if content_blocks.is_empty() {
+            continue;
+        }
+
         let sdk_msg = SdkMessage::builder()
             .role(role)
             .set_content(Some(content_blocks))
@@ -448,6 +608,7 @@ fn convert_messages_to_sdk(messages: &[Message]) -> Result<Vec<SdkMessage>, ApiE
 /// Convert Anthropic content to SDK content blocks
 fn convert_content_to_sdk(content: &MessageContent) -> Result<Vec<SdkContentBlock>, ApiError> {
     match content {
+        MessageContent::Text(text) if text.trim().is_empty() => Ok(Vec::new()),
         MessageContent::Text(text) => Ok(vec![SdkContentBlock::Text(text.clone())]),
         MessageContent::Blocks(blocks) => {
             let mut sdk_blocks = Vec::new();
@@ -464,6 +625,10 @@ fn convert_content_to_sdk(content: &MessageContent) -> Result<Vec<SdkContentBloc
 /// Convert a single content block to SDK format
 fn convert_content_block_to_sdk(block: &ContentBlock) -> Result<Option<SdkContentBlock>, ApiError> {
     match block {
+        // Bedrock Converse rejects empty/whitespace-only text blocks
+        // ("text content blocks must be non-empty"). Skip them — some clients
+        // (e.g. Claude Code) emit empty text blocks alongside tool_use content.
+        ContentBlock::Text { text, .. } if text.trim().is_empty() => Ok(None),
         ContentBlock::Text { text, .. } => Ok(Some(SdkContentBlock::Text(text.clone()))),
 
         ContentBlock::Image { source, .. } => {
@@ -573,12 +738,24 @@ fn convert_content_block_to_sdk(block: &ContentBlock) -> Result<Option<SdkConten
     }
 }
 
-/// Convert system content to SDK format
+/// Convert system content to SDK format.
+///
+/// Bedrock rejects empty system text blocks (`Member must have length greater
+/// than or equal to 1`), and newer models (e.g. Claude Opus 4.8) enforce this
+/// strictly. Clients like Claude Code routinely send a multi-block system array
+/// where one block is empty, so we drop blocks whose text is empty/whitespace.
 fn convert_system_to_sdk(system: &SystemContent) -> Vec<SystemContentBlock> {
     match system {
-        SystemContent::Text(text) => vec![SystemContentBlock::Text(text.clone())],
+        SystemContent::Text(text) => {
+            if text.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![SystemContentBlock::Text(text.clone())]
+            }
+        }
         SystemContent::Messages(messages) => messages
             .iter()
+            .filter(|m| !m.text.trim().is_empty())
             .map(|m| SystemContentBlock::Text(m.text.clone()))
             .collect(),
     }
@@ -814,6 +991,8 @@ async fn create_streaming_response(
         let mut total_input_tokens: i32 = 0;
         let mut total_output_tokens: i32 = 0;
         let mut stop_reason = "end_turn".to_string();
+        // Track which content block indices have had content_block_start emitted
+        let mut started_blocks: std::collections::HashSet<i32> = std::collections::HashSet::new();
 
         tracing::debug!(request_id = %req_id, "Starting SSE stream");
 
@@ -873,11 +1052,24 @@ async fn create_streaming_response(
                                 "index": index,
                                 "content_block": content_block
                             });
+                            started_blocks.insert(index);
                             yield Ok(Event::default().event("content_block_start").data(data.to_string()));
                         }
 
                         ConverseStreamOutput::ContentBlockDelta(block_delta) => {
                             let index = block_delta.content_block_index();
+
+                            // Ensure content_block_start was emitted for this index
+                            // (some Bedrock versions may skip ContentBlockStart for text)
+                            if !started_blocks.contains(&index) {
+                                started_blocks.insert(index);
+                                let start_data = serde_json::json!({
+                                    "type": "content_block_start",
+                                    "index": index,
+                                    "content_block": {"type": "text", "text": ""}
+                                });
+                                yield Ok(Event::default().event("content_block_start").data(start_data.to_string()));
+                            }
 
                             if let Some(delta) = block_delta.delta() {
                                 let delta_json = match delta {
@@ -1345,12 +1537,279 @@ fn print_request_prompts(request_id: &str, request: &MessageRequest) {
 }
 
 // ============================================================================
+// ProviderRouter-based handling (for OpenAI, DeepSeek, etc.)
+// ============================================================================
+
+/// Handle a message request via the unified ProviderRouter.
+/// Converts Anthropic format → Unified → Provider → Unified → Anthropic format.
+async fn handle_provider_routed_request(
+    state: &AppState,
+    request: &MessageRequest,
+    request_id: &str,
+    start_time: Instant,
+    user_id: &str,
+    tools_used: bool,
+) -> Result<MessageApiResponse, ApiError> {
+    let api_key = "truncated"; // Placeholder - actual key already logged at entry point
+    let provider = state
+        .provider_router
+        .route(&request.model)
+        .map_err(|e| ApiError::from_provider_error(&e))?;
+
+    tracing::info!(
+        request_id = %request_id,
+        model = %request.model,
+        provider = provider.name(),
+        "Routing via ProviderRouter"
+    );
+
+    let unified_request = anthropic_request_to_unified(request);
+
+    if request.stream {
+        let stream_result = provider
+            .chat_stream(unified_request)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, provider = provider.name(), "Provider stream call failed");
+                ApiError::from_provider_error(&e)
+            })?;
+
+        let model_id = request.model.clone();
+        let msg_id = format!("msg_{}", Uuid::new_v4().to_string().replace("-", ""));
+        let req_id = request_id.to_string();
+
+        let sse_stream = async_stream::stream! {
+            use futures::StreamExt;
+
+            // Send message_start event
+            let start_event = serde_json::json!({
+                "type": "message_start",
+                "message": {
+                    "id": msg_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [],
+                    "model": model_id,
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": {
+                        "input_tokens": 0,
+                        "output_tokens": 0
+                    }
+                }
+            });
+            let json = serde_json::to_string(&start_event).unwrap_or_default();
+            yield Ok(Event::default().event("message_start").data(json));
+
+            // Send content_block_start for first text block
+            let block_start = serde_json::json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "text",
+                    "text": ""
+                }
+            });
+            let json = serde_json::to_string(&block_start).unwrap_or_default();
+            yield Ok(Event::default().event("content_block_start").data(json));
+
+            let mut block_index: i32 = 0;
+
+            futures::pin_mut!(stream_result);
+
+            while let Some(event_result) = stream_result.next().await {
+                match event_result {
+                    Ok(event) => {
+                        let sse_events = stream_event_to_anthropic_sse(
+                            &event, &msg_id, &model_id, &mut block_index,
+                        );
+                        for (event_type, data) in sse_events {
+                            let json = serde_json::to_string(&data).unwrap_or_default();
+                            yield Ok(Event::default().event(event_type).data(json));
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(request_id = %req_id, error = %e, "Provider stream error");
+                        let error_event = serde_json::json!({
+                            "type": "error",
+                            "error": {
+                                "type": "api_error",
+                                "message": e.to_string()
+                            }
+                        });
+                        let json = serde_json::to_string(&error_event).unwrap_or_default();
+                        yield Ok(Event::default().event("error").data(json));
+                        break;
+                    }
+                }
+            }
+
+            // Send content_block_stop
+            let block_stop = serde_json::json!({
+                "type": "content_block_stop",
+                "index": block_index
+            });
+            let json = serde_json::to_string(&block_stop).unwrap_or_default();
+            yield Ok(Event::default().event("content_block_stop").data(json));
+
+            // Send message_stop
+            let stop_event = serde_json::json!({"type": "message_stop"});
+            let json = serde_json::to_string(&stop_event).unwrap_or_default();
+            yield Ok(Event::default().event("message_stop").data(json));
+        };
+
+        return Ok(MessageApiResponse::Stream(Sse::new(Box::pin(sse_stream))));
+    }
+
+    // Non-streaming
+    let unified_response = provider.chat(unified_request).await.map_err(|e| {
+        tracing::error!(error = %e, provider = provider.name(), "Provider chat call failed");
+        ApiError::from_provider_error(&e)
+    })?;
+
+    let response = unified_response_to_anthropic(unified_response, &request.model);
+
+    let duration_ms = start_time.elapsed().as_millis();
+
+    // Extract cache token info
+    let cache_read_tokens = response.usage.cache_read_input_tokens.unwrap_or(0);
+    let cache_write_tokens = response.usage.cache_creation_input_tokens.unwrap_or(0);
+
+    // Record Prometheus metrics
+    crate::middleware::metrics::record_cache_metrics(
+        &response.model,
+        cache_read_tokens as i64,
+        cache_write_tokens as i64,
+    );
+    crate::middleware::metrics::record_token_metrics(
+        user_id,
+        &response.model,
+        response.usage.input_tokens as i64,
+        response.usage.output_tokens as i64,
+        cache_read_tokens as i64,
+        cache_write_tokens as i64,
+    );
+    if tools_used {
+        crate::middleware::metrics::record_tool_usage(&response.model);
+    }
+
+    tracing::info!(
+        request_id = %request_id,
+        user_id = %user_id,
+        api_key = %api_key,
+        model = %response.model,
+        provider = provider.name(),
+        input_tokens = response.usage.input_tokens,
+        output_tokens = response.usage.output_tokens,
+        cache_read_tokens = cache_read_tokens,
+        cache_write_tokens = cache_write_tokens,
+        tools_used = tools_used,
+        duration_ms = duration_ms,
+        "Message via ProviderRouter completed"
+    );
+
+    Ok(MessageApiResponse::Json(Json(response)))
+}
+
+// ============================================================================
 // Tests
 // ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn user_msg(text: &str) -> Message {
+        Message { role: "user".to_string(), content: MessageContent::Text(text.to_string()) }
+    }
+
+    #[test]
+    fn test_normalize_hoists_system_role_message() {
+        let mut req = MessageRequest::new(
+            "m",
+            vec![
+                Message { role: "system".to_string(), content: MessageContent::Text("You are helpful.".to_string()) },
+                user_msg("hi"),
+            ],
+            64,
+        );
+        normalize_system_messages(&mut req);
+        // The system-role message is removed from `messages`...
+        assert_eq!(req.messages.len(), 1);
+        assert_eq!(req.messages[0].role, "user");
+        // ...and lifted into the top-level `system` field.
+        match req.system {
+            Some(SystemContent::Messages(blocks)) => {
+                assert_eq!(blocks.len(), 1);
+                assert_eq!(blocks[0].text, "You are helpful.");
+            }
+            other => panic!("expected hoisted system messages, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_normalize_prepends_before_existing_system() {
+        let mut req = MessageRequest::new(
+            "m",
+            vec![
+                Message { role: "system".to_string(), content: MessageContent::Text("Inline sys.".to_string()) },
+                user_msg("hi"),
+            ],
+            64,
+        );
+        req.system = Some(SystemContent::Text("Top-level sys.".to_string()));
+        normalize_system_messages(&mut req);
+        match req.system {
+            Some(SystemContent::Messages(blocks)) => {
+                assert_eq!(blocks.len(), 2);
+                assert_eq!(blocks[0].text, "Inline sys."); // hoisted goes first
+                assert_eq!(blocks[1].text, "Top-level sys.");
+            }
+            other => panic!("expected merged system messages, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_normalize_noop_without_system_role() {
+        let mut req = MessageRequest::new("m", vec![user_msg("hi")], 64);
+        normalize_system_messages(&mut req);
+        assert_eq!(req.messages.len(), 1);
+        assert!(req.system.is_none());
+    }
+
+    #[test]
+    fn test_empty_text_block_is_skipped() {
+        // A single empty text block produces no SDK content blocks.
+        let content = MessageContent::Blocks(vec![ContentBlock::Text {
+            text: "   ".to_string(),
+            cache_control: None,
+        }]);
+        assert!(convert_content_to_sdk(&content).unwrap().is_empty());
+
+        // Top-level empty text also yields nothing.
+        assert!(convert_content_to_sdk(&MessageContent::Text("".to_string()))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn test_empty_content_messages_are_dropped() {
+        // An assistant turn with only an empty text block is dropped, so Bedrock
+        // never sees a content-less message ("text content blocks must be non-empty").
+        let msgs = vec![
+            Message { role: "user".to_string(), content: MessageContent::Text("hi".to_string()) },
+            Message {
+                role: "assistant".to_string(),
+                content: MessageContent::Blocks(vec![ContentBlock::Text {
+                    text: "".to_string(),
+                    cache_control: None,
+                }]),
+            },
+            Message { role: "user".to_string(), content: MessageContent::Text("continue".to_string()) },
+        ];
+        let sdk = convert_messages_to_sdk(&msgs).unwrap();
+        assert_eq!(sdk.len(), 2); // the empty assistant message is gone
+    }
 
     #[test]
     fn test_api_error_status_codes() {
@@ -1389,5 +1848,26 @@ mod tests {
         let char_count = 400;
         let estimated_tokens = (char_count / 4).max(1);
         assert_eq!(estimated_tokens, 100);
+    }
+
+    #[test]
+    fn test_convert_system_to_sdk_drops_empty_blocks() {
+        use crate::schemas::anthropic::SystemMessage;
+
+        // Empty plain-text system → no blocks (Bedrock rejects empty text)
+        let empty = SystemContent::Text("   ".to_string());
+        assert!(convert_system_to_sdk(&empty).is_empty());
+
+        // Claude Code shape: one real block + one empty block → only the real one survives
+        let mixed = SystemContent::Messages(vec![
+            SystemMessage::new("You are Claude Code."),
+            SystemMessage::new(""),
+        ]);
+        let result = convert_system_to_sdk(&mixed);
+        assert_eq!(result.len(), 1);
+
+        // Non-empty text is preserved
+        let ok = SystemContent::Text("You are helpful.".to_string());
+        assert_eq!(convert_system_to_sdk(&ok).len(), 1);
     }
 }

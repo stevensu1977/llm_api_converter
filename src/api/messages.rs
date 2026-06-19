@@ -586,6 +586,13 @@ fn convert_messages_to_sdk(messages: &[Message]) -> Result<Vec<SdkMessage>, ApiE
 
         let content_blocks = convert_content_to_sdk(&msg.content)?;
 
+        // Bedrock Converse rejects messages with no content blocks. A message can
+        // become empty after dropping blank text blocks (e.g. an assistant turn
+        // that carried only an empty text block); skip it entirely.
+        if content_blocks.is_empty() {
+            continue;
+        }
+
         let sdk_msg = SdkMessage::builder()
             .role(role)
             .set_content(Some(content_blocks))
@@ -601,6 +608,7 @@ fn convert_messages_to_sdk(messages: &[Message]) -> Result<Vec<SdkMessage>, ApiE
 /// Convert Anthropic content to SDK content blocks
 fn convert_content_to_sdk(content: &MessageContent) -> Result<Vec<SdkContentBlock>, ApiError> {
     match content {
+        MessageContent::Text(text) if text.trim().is_empty() => Ok(Vec::new()),
         MessageContent::Text(text) => Ok(vec![SdkContentBlock::Text(text.clone())]),
         MessageContent::Blocks(blocks) => {
             let mut sdk_blocks = Vec::new();
@@ -617,6 +625,10 @@ fn convert_content_to_sdk(content: &MessageContent) -> Result<Vec<SdkContentBloc
 /// Convert a single content block to SDK format
 fn convert_content_block_to_sdk(block: &ContentBlock) -> Result<Option<SdkContentBlock>, ApiError> {
     match block {
+        // Bedrock Converse rejects empty/whitespace-only text blocks
+        // ("text content blocks must be non-empty"). Skip them — some clients
+        // (e.g. Claude Code) emit empty text blocks alongside tool_use content.
+        ContentBlock::Text { text, .. } if text.trim().is_empty() => Ok(None),
         ContentBlock::Text { text, .. } => Ok(Some(SdkContentBlock::Text(text.clone()))),
 
         ContentBlock::Image { source, .. } => {
@@ -1763,6 +1775,40 @@ mod tests {
         normalize_system_messages(&mut req);
         assert_eq!(req.messages.len(), 1);
         assert!(req.system.is_none());
+    }
+
+    #[test]
+    fn test_empty_text_block_is_skipped() {
+        // A single empty text block produces no SDK content blocks.
+        let content = MessageContent::Blocks(vec![ContentBlock::Text {
+            text: "   ".to_string(),
+            cache_control: None,
+        }]);
+        assert!(convert_content_to_sdk(&content).unwrap().is_empty());
+
+        // Top-level empty text also yields nothing.
+        assert!(convert_content_to_sdk(&MessageContent::Text("".to_string()))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn test_empty_content_messages_are_dropped() {
+        // An assistant turn with only an empty text block is dropped, so Bedrock
+        // never sees a content-less message ("text content blocks must be non-empty").
+        let msgs = vec![
+            Message { role: "user".to_string(), content: MessageContent::Text("hi".to_string()) },
+            Message {
+                role: "assistant".to_string(),
+                content: MessageContent::Blocks(vec![ContentBlock::Text {
+                    text: "".to_string(),
+                    cache_control: None,
+                }]),
+            },
+            Message { role: "user".to_string(), content: MessageContent::Text("continue".to_string()) },
+        ];
+        let sdk = convert_messages_to_sdk(&msgs).unwrap();
+        assert_eq!(sdk.len(), 2); // the empty assistant message is gone
     }
 
     #[test]

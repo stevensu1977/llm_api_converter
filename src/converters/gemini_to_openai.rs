@@ -139,12 +139,14 @@ impl GeminiToOpenAIConverter {
                 completion_tokens: u.candidates_token_count,
                 total_tokens: u.total_token_count,
                 completion_tokens_details: None,
+                prompt_tokens_details: None,
             },
             None => CompletionUsage {
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 total_tokens: 0,
                 completion_tokens_details: None,
+                prompt_tokens_details: None,
             },
         }
     }
@@ -237,6 +239,7 @@ impl GeminiToOpenAIConverter {
                 completion_tokens: u.candidates_token_count,
                 total_tokens: u.total_token_count,
                 completion_tokens_details: None,
+                prompt_tokens_details: None,
             }),
             system_fingerprint: None,
         }

@@ -13,6 +13,7 @@ pub mod prompt_cache;
 pub mod provider;
 pub mod provider_router;
 pub mod ptc;
+pub mod unified_conv;
 pub mod usage_tracker;
 
 pub use backend_pool::{

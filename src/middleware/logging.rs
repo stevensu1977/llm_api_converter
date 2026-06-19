@@ -116,10 +116,19 @@ pub async fn log_request(request: Request, next: Next) -> Response<Body> {
     // Calculate request duration
     let duration = start.elapsed();
     let duration_ms = duration.as_secs_f64() * 1000.0;
+    let duration_secs = duration.as_secs_f64();
 
     // Get response status
     let status = response.status();
     let status_code = status.as_u16();
+
+    // Record Prometheus metrics for this request
+    crate::middleware::metrics::record_http_request(
+        method.as_str(),
+        &path,
+        status_code,
+        duration_secs,
+    );
 
     // Log the response
     if status.is_success() {

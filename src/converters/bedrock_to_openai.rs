@@ -229,6 +229,7 @@ impl BedrockToOpenAIConverter {
             completion_tokens: bedrock_usage.output_tokens,
             total_tokens: bedrock_usage.input_tokens + bedrock_usage.output_tokens,
             completion_tokens_details: None,
+            prompt_tokens_details: None,
         }
     }
 
@@ -435,6 +436,7 @@ impl BedrockToOpenAIConverter {
                         completion_tokens: metadata.usage.output_tokens,
                         total_tokens: metadata.usage.input_tokens + metadata.usage.output_tokens,
                         completion_tokens_details: None,
+                        prompt_tokens_details: None,
                     }),
                 }))
             }

@@ -14,7 +14,7 @@ use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
     response::{sse::Event, IntoResponse, Response, Sse},
-    Json,
+    Extension, Json,
 };
 use futures::stream::Stream;
 use std::convert::Infallible;
@@ -29,7 +29,10 @@ use crate::schemas::openai::{
     current_timestamp, generate_completion_id,
 };
 use crate::server::state::AppState;
-use crate::services::{BedrockError, ConverseRequest};
+use crate::services::{BedrockError, ConverseRequest, ProviderError};
+use crate::services::unified_conv::{
+    openai_request_to_unified, unified_response_to_openai, stream_event_to_openai_chunk,
+};
 
 // ============================================================================
 // Error Types
@@ -86,6 +89,22 @@ impl OpenAIApiError {
         }
     }
 
+    pub fn from_provider_error(err: &ProviderError) -> Self {
+        match err {
+            ProviderError::Auth(msg) => Self::unauthorized(msg),
+            ProviderError::RateLimited(msg) => Self::rate_limited(msg),
+            ProviderError::ModelNotFound(msg) => Self::bad_request(format!("Model not found: {}", msg)),
+            ProviderError::Timeout => Self::internal_error("Request timed out"),
+            ProviderError::NoCredentials => Self::unauthorized("No available credentials"),
+            ProviderError::Api { code, message } => Self {
+                status: StatusCode::from_u16(*code as u16).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                error: OpenAIErrorResponse::server_error(message),
+            },
+            ProviderError::Http(msg) => Self::internal_error(msg),
+            ProviderError::Internal(msg) => Self::internal_error(msg),
+        }
+    }
+
     pub fn from_conversion_error(err: &OpenAIConversionError) -> Self {
         match err {
             OpenAIConversionError::InvalidContent(msg) => Self::bad_request(msg),
@@ -137,16 +156,48 @@ impl IntoResponse for ChatCompletionApiResponse {
 pub async fn chat_completions(
     State(state): State<AppState>,
     _headers: HeaderMap,
+    api_key_info: Option<Extension<crate::middleware::auth::ApiKeyInfo>>,
     Json(request): Json<ChatCompletionRequest>,
 ) -> Result<ChatCompletionApiResponse, OpenAIApiError> {
     let start_time = Instant::now();
     let request_id = Uuid::new_v4().to_string();
 
-    // Use converter to get Bedrock model ID
+    // Extract API key info for logging
+    let user_id = api_key_info.as_ref().map(|k| k.user_id.as_str()).unwrap_or("unknown");
+    let api_key = api_key_info.as_ref().map(|k| k.api_key.as_str()).unwrap_or("none");
+    let tools_used = request.tools.as_ref().map_or(false, |t| !t.is_empty());
+
+    // Check for unsupported features
+    if request.n.map(|n| n > 1).unwrap_or(false) {
+        return Err(OpenAIApiError::bad_request(
+            "Only n=1 is supported. Multiple completions are not available.",
+        ));
+    }
+
+    // Try ProviderRouter first for non-Bedrock models (OpenAI, DeepSeek, etc.)
+    if let Ok(provider) = state.provider_router.route(&request.model) {
+        let provider_name = provider.name();
+        if provider_name != "bedrock" && provider_name != "gemini" {
+            tracing::info!(
+                request_id = %request_id,
+                model = %request.model,
+                provider = provider_name,
+                message_count = request.messages.len(),
+                stream = request.stream,
+                "Routing via ProviderRouter to {} provider",
+                provider_name
+            );
+
+            return handle_via_provider_router(
+                &state, &request, &request_id, start_time, &api_key_info,
+            )
+            .await;
+        }
+    }
+
+    // Existing Bedrock path
     let openai_converter = OpenAIToBedrockConverter::new();
     let bedrock_model = openai_converter.convert_model_id(&request.model);
-
-    // Apply settings overrides if available
     let bedrock_model = state.bedrock.get_bedrock_model_id(&bedrock_model);
 
     tracing::info!(
@@ -156,15 +207,8 @@ pub async fn chat_completions(
         message_count = request.messages.len(),
         max_tokens = request.max_tokens.or(request.max_completion_tokens),
         stream = request.stream,
-        "Processing OpenAI chat completions request"
+        "Processing OpenAI chat completions request via Bedrock"
     );
-
-    // Check for unsupported features
-    if request.n.map(|n| n > 1).unwrap_or(false) {
-        return Err(OpenAIApiError::bad_request(
-            "Only n=1 is supported. Multiple completions are not available.",
-        ));
-    }
 
     // Build Converse request
     let converse_request = build_converse_request_from_openai(&state, &request, &bedrock_model)?;
@@ -204,12 +248,45 @@ pub async fn chat_completions(
 
     let duration_ms = start_time.elapsed().as_millis();
 
+    // Extract cache token info
+    let cache_read_tokens = response.usage.prompt_tokens_details
+        .as_ref()
+        .and_then(|d| d.cached_tokens)
+        .unwrap_or(0);
+    let cache_write_tokens = response.usage.completion_tokens_details
+        .as_ref()
+        .and_then(|d| d.cached_tokens)
+        .unwrap_or(0);
+
+    // Record Prometheus metrics
+    crate::middleware::metrics::record_cache_metrics(
+        &response.model,
+        cache_read_tokens as i64,
+        cache_write_tokens as i64,
+    );
+    crate::middleware::metrics::record_token_metrics(
+        user_id,
+        &response.model,
+        response.usage.prompt_tokens as i64,
+        response.usage.completion_tokens as i64,
+        cache_read_tokens as i64,
+        cache_write_tokens as i64,
+    );
+    if tools_used {
+        crate::middleware::metrics::record_tool_usage(&response.model);
+    }
+
     tracing::info!(
         request_id = %request_id,
+        user_id = %user_id,
+        api_key = %api_key,
         model = %response.model,
         bedrock_model = %bedrock_model,
         prompt_tokens = response.usage.prompt_tokens,
         completion_tokens = response.usage.completion_tokens,
+        cache_read_tokens = cache_read_tokens,
+        cache_write_tokens = cache_write_tokens,
+        tools_used = tools_used,
         finish_reason = ?response.choices.first().and_then(|c| c.finish_reason.as_ref()),
         duration_ms = duration_ms,
         "OpenAI chat completion request completed"
@@ -223,7 +300,7 @@ pub async fn chat_completions(
 // ============================================================================
 
 /// Build a Converse request from OpenAI ChatCompletionRequest
-fn build_converse_request_from_openai(
+pub(crate) fn build_converse_request_from_openai(
     _state: &AppState,
     request: &ChatCompletionRequest,
     bedrock_model: &str,
@@ -261,13 +338,15 @@ fn build_converse_request_from_openai(
 
     // Convert system messages
     if !system_messages.is_empty() {
+        // Bedrock rejects empty system text blocks (newer models like Claude
+        // Opus 4.8 enforce this strictly), so drop empty/whitespace-only ones.
         let system_blocks: Vec<SystemContentBlock> = system_messages
             .iter()
             .filter_map(|m| {
-                m.content.as_ref().map(|c| {
-                    SystemContentBlock::Text(c.to_string_content())
-                })
+                m.content.as_ref().map(|c| c.to_string_content())
             })
+            .filter(|text| !text.trim().is_empty())
+            .map(SystemContentBlock::Text)
             .collect();
 
         if !system_blocks.is_empty() {
@@ -543,7 +622,7 @@ fn document_to_json(doc: &aws_smithy_types::Document) -> serde_json::Value {
 // ============================================================================
 
 /// Convert Converse response to OpenAI ChatCompletionResponse
-fn convert_converse_to_openai(
+pub(crate) fn convert_converse_to_openai(
     output: aws_sdk_bedrockruntime::operation::converse::ConverseOutput,
     original_model: &str,
 ) -> Result<ChatCompletionResponse, OpenAIApiError> {
@@ -597,12 +676,14 @@ fn convert_converse_to_openai(
             completion_tokens: u.output_tokens(),
             total_tokens: u.input_tokens() + u.output_tokens(),
             completion_tokens_details: None,
+            prompt_tokens_details: None,
         })
         .unwrap_or(CompletionUsage {
             prompt_tokens: 0,
             completion_tokens: 0,
             total_tokens: 0,
             completion_tokens_details: None,
+            prompt_tokens_details: None,
         });
 
     let content = text_parts.join("");
@@ -865,6 +946,7 @@ async fn create_openai_streaming_response(
                                 completion_tokens: total_output_tokens,
                                 total_tokens: total_input_tokens + total_output_tokens,
                                 completion_tokens_details: None,
+                                prompt_tokens_details: None,
                             }),
                         };
                         let json = serde_json::to_string(&usage_chunk).unwrap_or_default();
@@ -887,4 +969,188 @@ async fn create_openai_streaming_response(
     };
 
     Ok(Sse::new(Box::pin(stream)))
+}
+
+// ============================================================================
+// ProviderRouter-based handling (for OpenAI, DeepSeek, etc.)
+// ============================================================================
+
+/// Handle a chat completion request via the unified ProviderRouter.
+/// Used for non-Bedrock/non-Gemini providers (OpenAI direct, DeepSeek, etc.)
+async fn handle_via_provider_router(
+    state: &AppState,
+    request: &ChatCompletionRequest,
+    request_id: &str,
+    start_time: Instant,
+    api_key_info: &Option<Extension<crate::middleware::auth::ApiKeyInfo>>,
+) -> Result<ChatCompletionApiResponse, OpenAIApiError> {
+    let provider = state
+        .provider_router
+        .route(&request.model)
+        .map_err(|e| OpenAIApiError::from_provider_error(&e))?;
+
+    let unified_request = openai_request_to_unified(request);
+
+    if request.stream {
+        let include_usage = request
+            .stream_options
+            .as_ref()
+            .map(|o| o.include_usage)
+            .unwrap_or(false);
+
+        let stream_result = provider
+            .chat_stream(unified_request)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, provider = provider.name(), "Provider stream call failed");
+                OpenAIApiError::from_provider_error(&e)
+            })?;
+
+        let model_id = request.model.clone();
+        let req_id = request_id.to_string();
+        let completion_id = generate_completion_id();
+        let created = current_timestamp();
+
+        let sse_stream = async_stream::stream! {
+            use futures::StreamExt;
+
+            // Send initial role chunk
+            let role_chunk = ChatCompletionChunk {
+                id: completion_id.clone(),
+                object: "chat.completion.chunk".to_string(),
+                created,
+                model: model_id.clone(),
+                choices: vec![ChunkChoice {
+                    index: 0,
+                    delta: ChunkDelta {
+                        role: Some(ChatRole::Assistant),
+                        content: None,
+                        tool_calls: None,
+                    },
+                    finish_reason: None,
+                    logprobs: None,
+                }],
+                system_fingerprint: None,
+                usage: None,
+            };
+            let json = serde_json::to_string(&role_chunk).unwrap_or_default();
+            yield Ok(Event::default().data(json));
+
+            let mut total_usage = None;
+
+            futures::pin_mut!(stream_result);
+
+            while let Some(event_result) = stream_result.next().await {
+                match event_result {
+                    Ok(event) => {
+                        if let crate::services::provider::StreamEvent::Usage(ref u) = event {
+                            total_usage = Some(CompletionUsage {
+                                prompt_tokens: u.input_tokens as i32,
+                                completion_tokens: u.output_tokens as i32,
+                                total_tokens: (u.input_tokens + u.output_tokens) as i32,
+                                completion_tokens_details: None,
+                                prompt_tokens_details: None,
+                            });
+                        }
+
+                        if let Some(chunk) = stream_event_to_openai_chunk(
+                            &event, &completion_id, &model_id, created,
+                        ) {
+                            let json = serde_json::to_string(&chunk).unwrap_or_default();
+                            yield Ok(Event::default().data(json));
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(request_id = %req_id, error = %e, "Provider stream error");
+                        let error_response = OpenAIErrorResponse::server_error(&e.to_string());
+                        let json = serde_json::to_string(&error_response).unwrap_or_default();
+                        yield Ok(Event::default().data(json));
+                        break;
+                    }
+                }
+            }
+
+            // Send usage if requested
+            if include_usage {
+                if let Some(usage) = total_usage {
+                    let usage_chunk = ChatCompletionChunk {
+                        id: completion_id.clone(),
+                        object: "chat.completion.chunk".to_string(),
+                        created,
+                        model: model_id.clone(),
+                        choices: vec![],
+                        system_fingerprint: None,
+                        usage: Some(usage),
+                    };
+                    let json = serde_json::to_string(&usage_chunk).unwrap_or_default();
+                    yield Ok(Event::default().data(json));
+                }
+            }
+
+            // Send [DONE]
+            yield Ok(Event::default().data("[DONE]"));
+        };
+
+        return Ok(ChatCompletionApiResponse::Stream(Sse::new(Box::pin(sse_stream))));
+    }
+
+    // Non-streaming
+    let unified_response = provider.chat(unified_request).await.map_err(|e| {
+        tracing::error!(error = %e, provider = provider.name(), "Provider chat call failed");
+        OpenAIApiError::from_provider_error(&e)
+    })?;
+
+    let response = unified_response_to_openai(unified_response, &request.model);
+
+    let duration_ms = start_time.elapsed().as_millis();
+
+    // Extract cache token info
+    let cache_read_tokens = response.usage.prompt_tokens_details
+        .as_ref()
+        .and_then(|d| d.cached_tokens)
+        .unwrap_or(0);
+    let cache_write_tokens = response.usage.completion_tokens_details
+        .as_ref()
+        .and_then(|d| d.cached_tokens)
+        .unwrap_or(0);
+    let tools_used = request.tools.as_ref().map_or(false, |t| !t.is_empty());
+
+    // Extract API key info
+    let user_id = api_key_info.as_ref().map(|k| k.user_id.as_str()).unwrap_or("unknown");
+    let api_key = api_key_info.as_ref().map(|k| k.api_key.as_str()).unwrap_or("none");
+
+    // Record Prometheus metrics
+    crate::middleware::metrics::record_cache_metrics(
+        &response.model,
+        cache_read_tokens as i64,
+        cache_write_tokens as i64,
+    );
+    crate::middleware::metrics::record_token_metrics(
+        user_id,
+        &response.model,
+        response.usage.prompt_tokens as i64,
+        response.usage.completion_tokens as i64,
+        cache_read_tokens as i64,
+        cache_write_tokens as i64,
+    );
+    if tools_used {
+        crate::middleware::metrics::record_tool_usage(&response.model);
+    }
+
+    tracing::info!(
+        request_id = %request_id,
+        user_id = %user_id,
+        api_key = %api_key,
+        model = %response.model,
+        provider = provider.name(),
+        prompt_tokens = response.usage.prompt_tokens,
+        completion_tokens = response.usage.completion_tokens,
+        cache_read_tokens = cache_read_tokens,
+        cache_write_tokens = cache_write_tokens,
+        tools_used = tools_used,
+        duration_ms = duration_ms,
+        "Chat completion via ProviderRouter completed"
+    );
+
+    Ok(ChatCompletionApiResponse::Json(Json(response)))
 }

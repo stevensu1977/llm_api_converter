@@ -12,22 +12,24 @@ use axum::{
 };
 use tower_http::cors::{Any, CorsLayer};
 
-use crate::api::{chat_completions, event_logging, health, messages, models};
+use crate::api::{chat_completions, event_logging, health, messages, models, responses, usage};
 use crate::error::ApiError;
 use crate::middleware::{
     auth::{extract_api_key, require_api_key, AuthState},
     logging::log_request,
+    metrics::metrics_handler,
     rate_limit::{rate_limit, RateLimitState},
 };
 use crate::server::state::AppState;
 
 /// Create the main application router
 pub fn create_router(state: AppState) -> Router {
-    // Health check routes (no authentication required)
+    // Health check and observability routes (no authentication required)
     let health_routes = Router::new()
         .route("/health", get(health::health_check))
         .route("/ready", get(health::readiness))
-        .route("/liveness", get(health::liveness));
+        .route("/liveness", get(health::liveness))
+        .route("/metrics", get(metrics_handler));
 
     // Event logging routes (no authentication required - telemetry)
     let event_logging_routes = Router::new()
@@ -60,8 +62,23 @@ pub fn create_router(state: AppState) -> Router {
     // Same authentication and rate limiting as Anthropic routes
     let openai_routes = Router::new()
         .route("/chat/completions", post(chat_completions::chat_completions))
+        .route("/responses", post(responses::create_response))
         .route("/models", get(models::list_models))
         .route("/models/:model_id", get(models::get_model))
+        // Rate limiting layer
+        .layer(middleware::from_fn_with_state(
+            rate_limit_state_clone.clone(),
+            rate_limit,
+        ))
+        // Authentication layer
+        .layer(middleware::from_fn_with_state(
+            auth_state_clone.clone(),
+            require_api_key,
+        ));
+
+    // Usage statistics routes (requires authentication)
+    let usage_routes = Router::new()
+        .route("/usage/stats", get(usage::get_usage_stats))
         // Rate limiting layer
         .layer(middleware::from_fn_with_state(
             rate_limit_state_clone,
@@ -81,6 +98,7 @@ pub fn create_router(state: AppState) -> Router {
     Router::new()
         .nest("/v1", anthropic_routes)
         .nest("/v1", openai_routes)
+        .nest("/v1", usage_routes)
         .nest("/api/event_logging", event_logging_routes)
         .merge(health_routes)
         // Fallback handler for unknown routes: check API key, return 401 or 403

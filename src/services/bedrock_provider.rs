@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::bedrock::BedrockService;
 use super::provider::{
     model_matches_pattern, LLMProvider, ProviderError, StreamResult, UnifiedChatRequest,
-    UnifiedChatResponse, UnifiedContentBlock, UnifiedUsage,
+    UnifiedChatResponse,
 };
 
 /// Bedrock model patterns — models that should be routed to AWS Bedrock.
